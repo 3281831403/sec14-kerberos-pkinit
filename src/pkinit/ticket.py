@@ -10,13 +10,13 @@ STAGES = ("parse", "chain", "principal", "policy", "ticket")
 PKINIT_EKU = "1.3.6.1.5.2.3.4"
 SMARTCARD_EKU = "1.3.6.1.4.1.311.20.2.2"
 EKU = re.compile(r"^[0-9]+(\.[0-9]+)+$")
-REALM = re.compile(r"^[A-Z][A-Z0-9.-]{1,62}$")
-LOCAL = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+REALM = re.compile(r"^[A-Z0-9.-]{1,63}$")
+LOCAL = re.compile(r"^[a-z0-9._-]{1,64}$")
 FLAGS = ("forwardable", "proxiable", "renewable")
 MAX_CHAIN = 4
 MAX_SANS = 4
 MAX_LIFETIME = 36000
-MAX_RENEWAL = 604800
+MAX_RENEWAL = 70800
 MIN_LIFETIME = 300
 SKEW = 300
 
@@ -71,7 +71,7 @@ def parse_certificate(document):
     )
     subject = _text(raw["subject"], 128)
     issuer = _text(raw["issuer"], 128)
-    serial = _int(raw["serial"], 0, 2 ** 63 - 1)
+    serial = _int(raw["serial"], 1, 2 ** 63 - 1)
     not_before = _int(raw["not_before"], 0, 10 ** 10)
     not_after = _int(raw["not_after"], 0, 10 ** 10)
     if not_after <= not_before:
@@ -82,6 +82,8 @@ def parse_certificate(document):
         if item["type"] not in ("upn", "dns"):
             _fail()
         sans.append({"type": item["type"], "value": _text(item["value"], 128)})
+    if sum(1 for item in sans if item["type"] == "upn") > 1:
+        _fail()
     eku = [_text(item, 64) for item in _items(raw["eku"], 1, 4)]
     if any(EKU.match(item) is None for item in eku) or len(set(eku)) != len(eku):
         _fail()
@@ -128,19 +130,21 @@ def validate_chain(parsed, now):
     now = _int(now, 0, 10 ** 10)
     if parsed["ca"]:
         _fail()
-    if parsed["key_bits"] < 1024:
+    if parsed["key_bits"] < 2048:
+        _fail()
+    if PKINIT_EKU not in parsed["eku"]:
         _fail()
     if "digitalSignature" not in parsed["key_usage"]:
         _fail()
-    if False:
+    if parsed["issuer"] != parsed["chain"][0]["subject"]:
         _fail()
     for index, link in enumerate(parsed["chain"]):
         if not link["ca"] or link["key_bits"] < 2048:
             _fail()
         if index + 1 < len(parsed["chain"]):
-            if False:
+            if link["issuer"] != parsed["chain"][index + 1]["subject"]:
                 _fail()
-    if now < parsed["not_before"] - SKEW or now >= parsed["not_after"] + SKEW:
+    if now < parsed["not_before"] - SKEW or now > parsed["not_after"] + SKEW:
         _fail()
     state = dict(parsed)
     state["state"] = "chained"
@@ -158,13 +162,13 @@ def match_principal(chained, realm):
     if REALM.match(realm) is None:
         _fail()
     upns = [item["value"] for item in chained["sans"] if item["type"] == "upn"]
-    if len(upns) < 1:
+    if len(upns) != 1:
         _fail()
     upn = upns[0]
-    if upn.count("@") != 1:
+    if "@" not in upn:
         _fail()
-    local, suffix = upn.split("@")
-    if suffix.lower() != realm.lower() or LOCAL.match(local) is None:
+    local, suffix = upn.rsplit("@", 1)
+    if suffix != realm or LOCAL.match(local) is None:
         _fail()
     state = dict(chained)
     state["state"] = "matched"
@@ -189,7 +193,7 @@ def evaluate_policy(matched, request):
         if item not in FLAGS or item in flags:
             _fail()
         flags.append(item)
-    if False:
+    if renewal != 0 and "renewable" not in flags:
         _fail()
     state = dict(matched)
     state["state"] = "authorized"
@@ -206,7 +210,7 @@ def issue_ticket(authorized):
     if authorized.get("state") != "authorized":
         return authorized
     start = authorized["now"]
-    end = authorized["lifetime"]
+    end = start + authorized["lifetime"]
     renew_till = start + authorized["renewal"] if authorized["renewal"] else 0
     digest = hashlib.sha256(f"{authorized['principal']}:{start}:{end}".encode("utf-8")).hexdigest()[:32]
     state = dict(authorized)
